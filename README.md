@@ -1,61 +1,60 @@
 # DMT
-Dual-endpoint Multiscale unbalanced Transport for anti-money-laundering detection
 
-This repository contains a Python research implementation of dual-endpoint multiscale transport (DMT) for transaction-level anti-money-laundering detection. The project studies how prior fund movements at a payment's sender and receiver can complement tabular and temporal representations. It includes data preparation, model training, benchmark comparisons, parameter search, calibration and analysis of allocation-derived concepts.
+Dual-endpoint multiscale unbalanced transport (DMT) scores individual payments for anti-money-laundering research. At the sender, the model estimates how much of a payment could be funded by earlier receipts, accounting for other outflows that draw on the same funds. At the receiver, it estimates how much of the money received before the payment had already flowed out.
 
-The associated manuscript, **“Dual-endpoint multiscale unbalanced transport for anti-money-laundering detection,”** has been submitted to **Expert Systems with Applications (ESWA)** and is currently under review. The full code will be made available after the review process is complete.
+**Code availability.** The manuscript *Dual-endpoint multiscale unbalanced transport for anti-money-laundering detection* is under review at *Expert Systems with Applications* (ESWA). This repository currently contains the README and [license](LICENSE). We plan to release the full training code after peer review.
 
-## Model and experiments
+## Four-expert DMT
 
-DMT combines four prediction paths:
+In the model, a learned gate assigns a weight to each expert's logit for the payment being scored.
 
-- **Tabular:** piecewise-linear embeddings of transaction attributes and historical summaries.
-- **Temporal:** separate sender and receiver encoders, using either GRUs or causal Transformers with query-based attention.
-- **Transport:** learned allocations between earlier inflows and outflows at both endpoints, evaluated over 6-, 24-, 168- and 720-hour horizons.
-- **Concept:** twelve allocation-derived quantities describing funding coverage, residual funding, turnover and fragmentation.
+| Expert | What it uses |
+| --- | --- |
+| Tabular | Piecewise-linear embeddings of payment attributes and historical summaries. |
+| Temporal | A GRU or causal Transformer encodes each endpoint's history. Attention weights depend on both the payment and each earlier event. |
+| Transport | A learned allocation from earlier inflows to later outflows at each endpoint, solved separately over 6, 24, 168 and 720 hours. The payment being scored enters the sender allocation as an outflow. The receiver allocation uses only earlier transactions. |
+| Concept | Twelve quantities derived from the allocations. They include sender funding coverage and receiver turnover at each horizon, plus residual funding, unexplained outflow and fragmentation at the longest horizon. |
 
-A learned gate combines the expert logits. The sender allocation includes the queried payment as outgoing demand; the receiver allocation summarizes preceding transactions.
+## Sparse DMT in the manuscript revision
 
-The full experiment suite evaluates DMT, a variant with transport and concepts removed, a deterministic-proxy variant, and 19 comparator families:
+For each payment, each of the two sparse DMT predictors solves one 720-hour allocation per endpoint and derives the shorter-window summaries from that plan. The predictors use direct allocations and retain endpoint summaries whose association with the label has the same sign in four chronological training blocks. Both use observed links through third accounts and omit the learned allocation features and concepts for those links.
+
+One predictor normalizes costs using the current encoder and the other uses a frozen reference encoder. The final score averages the logits of their tree models. Evaluation of sparse DMT so far uses development data.
+
+## Four-expert benchmark design
+
+The benchmark uses four synthetic transaction datasets. Three come from public releases. The fourth is generated from profiles in `configs/amlsim/`, with the generator version and realized population counts recorded for each run. [TransXion](https://github.com/chaos-max/TransXion) · [AMLNet v2.0](https://zenodo.org/records/21237971) · [IBM HI-Small](https://www.kaggle.com/datasets/ealtman2019/ibm-transactions-for-anti-money-laundering-aml) · [AMLSim generator](https://github.com/IBM/AMLSim)
+
+Alongside DMT, the suite includes a model with both the transport and concept paths removed, a variant that uses deterministic allocation proxies, and 19 comparators.
 
 | Group | Comparators |
-|---|---|
-| Tabular | Raw logistic regression, raw XGBoost, history-informed XGBoost and LightGBM, historical MLP |
-| Graph and allocation | GraphSAGE, GAT, TGAT-style, TGN-style, MultiGIN, line graph, transport-concept classifier |
-| Snapshot | EvolveGCN–GRU and six combinations of GCN or GAT with GRU, LSTM or Transformer heads |
+| --- | --- |
+| Tabular and history (5) | Logistic regression and XGBoost on raw attributes, XGBoost and LightGBM on history features, and a history-feature MLP. |
+| Graph and allocation (7) | GraphSAGE, GAT, TGAT-style and TGN-style models, MultiGIN, a line-graph classifier and a transport-concept classifier. |
+| Snapshot (7) | EvolveGCN–GRU and six combinations of a GCN or GAT encoder with a GRU, LSTM or causal Transformer head. |
 
-Graph comparators use local retained-history adaptations. The suite also studies history length, transport parameters, population construction, concept behavior and numerical convergence. Evaluation includes average precision, calibration, alert-budget performance, seed variation and paired bootstrap intervals.
+The graph models use local transaction histories adapted to the payment-scoring task. Evaluation covers average precision, calibration, positives found at fixed alert budgets, variation across training seeds and paired bootstrap intervals.
 
-## Installation
+For each payment, the default pipeline builds same-currency histories from strictly earlier transactions and fits preprocessing statistics on training data. When a group of positive transactions crosses a partition boundary, the default excludes the affected transactions from prediction targets. Earlier transactions in that group can still appear in a later payment's history. This rule uses labels to define the retrospective benchmark population. The `purge` stage compares alternative rules for targets and histories.
 
-Use Python 3.11 or later. Native ARM64 Python 3.12 is the tested configuration on Apple Silicon. From the directory containing `setup.sh` and `run.sh`:
+## Running the four-expert benchmark after release
+
+### Environment
+
+Use Python 3.11 or later. The reference Apple Silicon environment uses native ARM64 Python 3.12. From the directory containing `setup.sh` and `run.sh`, run
 
 ```bash
 bash setup.sh
 ./run.sh doctor
 ```
 
-Setup creates an isolated `.venv`, installs `requirements-tested.txt`, checks dependencies and runs the tests. `requirements.txt` contains broader dependency bounds; `requirements-lock-macos-arm64-py312.txt` records the resolved packages for the tested macOS environment. Use `AML_PYTHON` to select a Python interpreter or `bash setup.sh --recreate` to rebuild the environment while preserving the previous installation.
+Setup creates `.venv`, installs `requirements-tested.txt`, checks dependencies and runs the tests. The broader package bounds are in `requirements.txt`. The resolved Apple Silicon environment is in `requirements-lock-macos-arm64-py312.txt`. Set `AML_PYTHON` to choose an interpreter. Use `bash setup.sh --recreate` to rebuild the environment and preserve the previous installation.
 
-AMLSim generation additionally requires a Java 8 JDK, Maven, Git and MASON 20. These system dependencies are checked separately from Python package installation.
+Generating AMLSim data requires a Java 8 JDK, Maven, Git and MASON 20. The setup checks these tools separately.
 
-## Running experiments
+### Development check
 
-Inspect the experiment plan before starting a benchmark:
-
-```bash
-./run.sh --suite full --dry-run
-```
-
-Run the complete suite across all four datasets:
-
-```bash
-./run.sh --suite full --run-name full_benchmark
-```
-
-The workflow acquires missing datasets, prepares features and histories, selects configurations, trains final models, fits calibration and exports analyses. The default grid schedules 1,308 training fits, including five final seeds and the sensitivity studies.
-
-For a small development check on IBM HI-Small:
+For a short run on IBM HI-Small, use
 
 ```bash
 ./run.sh --suite full --datasets ibm_hi_small \
@@ -63,45 +62,52 @@ For a small development check on IBM HI-Small:
   --stages primary diagnostics analysis --run-name development_check
 ```
 
-Development mode uses a label-enriched target subset and marks its outputs `pipeline_validation_only`. These outputs check the workflow; they do not estimate performance at the dataset's natural prevalence. Omit `--development` for benchmark runs.
+Development mode selects a target subset enriched for positive labels and marks its outputs `pipeline_validation_only`. Its scores apply to that subset. Omit `--development` to evaluate the full eligible benchmark population.
 
-Use `--datasets` to select datasets and `--stages` to select work:
+### Full benchmark
 
-| Stage | Work performed |
-|---|---|
-| `primary` | Configuration selection and final model fits |
-| `purge` | Comparisons of target and historical-context exclusion policies |
-| `sensitivity` | DMT history and transport parameter studies |
-| `diagnostics` | Allocation examples, concept agreement and solver accuracy |
-| `analysis` | Ensembles, uncertainty, calibration and subgroup summaries |
-
-Later stages use the selected configurations and model outputs from `primary`. Repeating a command reuses completed jobs when the recorded code, settings and inputs match. Keep the dependency environment fixed when resuming, and use a new `--run-name` after changing the experiment configuration.
-
-## Parameter search
-
-The default uses a compact grid. Bounded random search explores learning rates, network widths, regularization and model-specific settings. Candidate configurations are ranked by selection-partition average precision, with Brier score as the tie-breaker. Calibration and test partitions remain separate from parameter selection.
+Preview the fit count, then start a named run across all four datasets.
 
 ```bash
-# Search twenty candidates per model and save the selected configurations
+./run.sh --suite full --dry-run
+./run.sh --suite full --run-name full_benchmark
+```
+
+The default plan schedules 1,308 training fits, including final fits across five seeds and the sensitivity studies. The workflow acquires missing data, prepares histories and features, selects configurations, fits the models, calibrates predictions and exports the analyses. Use `--datasets` to limit the datasets and `--stages` to select stages.
+
+| Stage | Purpose |
+| --- | --- |
+| `primary` | Select configurations and train the final models. |
+| `purge` | Compare rules for excluding targets and historical context. |
+| `sensitivity` | Vary DMT's history length and transport parameters. |
+| `diagnostics` | Inspect example allocations, concept agreement and solver accuracy. |
+| `analysis` | Evaluate ensembles, uncertainty, calibration and subgroups. |
+
+Later stages use the selections and outputs from `primary`. To resume, keep the dependency environment fixed and repeat the command. Completed jobs are reused when the recorded code, settings and inputs match. Choose a new `--run-name` when changing the experiment configuration.
+
+### Parameter search
+
+The default search uses a compact grid. Bounded random search varies learning rates, network widths, regularization and model-specific settings. Selection uses average precision on the selection partition, with Brier score as the tie-breaker. Calibration and test data are held apart from this search.
+
+```bash
+# Select among 20 candidates per model and save the configurations.
 ./run.sh --suite full --search random --search-trials 20 \
   --search-only --run-name full_random20
 
-# Continue with final fits and analyses using the saved selections
+# Use the saved selections for the final fits and analyses.
 ./run.sh --suite full --search random --search-trials 20 \
   --run-name full_random20
 ```
 
-Search ranges are defined in `configs/search_space.json`. Pass a modified copy with `--search-space`. `--search-seed` controls parameter sampling, while `--search-seeds 11 22 33` repeats each candidate across training seeds. Final evaluation defaults to seeds 11, 22, 33, 44 and 55. Use `--batch-size`, `--patience` and `--max-epochs` to set training budgets, and add `--dry-run` to inspect the resulting fit count. Development mode caps the search at one candidate per model.
+Edit a copy of `configs/search_space.json` and pass it with `--search-space` to change the ranges. Use `--search-seed` for parameter sampling and `--search-seeds 11 22 33` to fit each candidate with multiple training seeds. Final fits default to seeds 11, 22, 33, 44 and 55. The training budget is set by `--batch-size`, `--patience` and `--max-epochs`. Development mode caps the search at one candidate per model.
 
-## Data and outputs
+### Data and outputs
 
-The data adapters support TransXion, AMLNet-v2, IBM HI-Small and AMLSim. Public-source downloads are versioned or checksum-verified. AMLSim populations are newly generated from the profiles in `configs/amlsim/`, with their realized counts and generator provenance recorded.
-
-By default, `Data/` and `Experiments/` are created alongside the code directory:
+The release layout places `Data/` and `Experiments/` beside the code directory.
 
 ```text
 AML/
-├── Codes/              # Source code and configuration
+├── Codes/              # Source, configurations, tests and scripts
 ├── Data/
 │   ├── raw/            # Downloaded source files
 │   ├── canonical/      # Canonical transaction tables
@@ -110,19 +116,18 @@ AML/
 └── Experiments/        # Named runs, checkpoints, predictions and analyses
 ```
 
-`--root` selects a different parent directory for `Data/` and `Experiments/`. `--no-download` requires the canonical datasets to be available locally. The source tree contains the implementation in `aml_pipeline/`, configuration files in `configs/`, validation tests in `tests/` and supporting checks in `scripts/`.
+Use `--root` to choose the parent of `Data/` and `Experiments/`. Use `--no-download` when the canonical datasets are already available locally. Public downloads are versioned or checked against a checksum. Each run records source hashes, split membership, model settings, selected configurations, calibration parameters and predictions aligned by transaction.
 
-Histories contain strictly earlier transactions, and preprocessing statistics are fitted on training data. The default preparation uses same-currency histories and excludes crossing positive groups from prediction targets while retaining their earlier transactions as observable context. Alternative population policies are evaluated by the `purge` stage. Run records include source hashes, split membership, model settings, selected configurations, calibration parameters and aligned predictions.
+Within `Codes/`, the model and pipeline live in `aml_pipeline/`, configurations in `configs/`, tests in `tests/` and supporting checks in `scripts/`.
 
-## Hardware and validation
+### Hardware and tests
 
-`--device auto` selects an available accelerator for neural models, including MPS on Apple Silicon and CUDA on supported hosts. Use `--device cpu`, `--device mps` or `--device cuda` to choose explicitly. Boosting, logistic regression, data preparation and statistical analysis run on the CPU.
+Neural models support `--device auto`, `--device cpu`, `--device mps` and `--device cuda`. Automatic selection uses an available accelerator. Boosting, logistic regression, data preparation and statistical analysis run on the CPU. Each fit records its device and runtime.
 
-MPS uses float32 model arithmetic. Timestamp ordering, horizon membership and snapshot boundaries are computed from integer microseconds before transfer. Performance depends on the model and batch size; device selection and runtime measurements are recorded per fit.
+On Apple Silicon, MPS uses float32 for model arithmetic. The pipeline computes timestamp order, horizon membership and snapshot boundaries in integer microseconds before transferring data to the device.
 
 ```bash
-./run.sh doctor
 ./run.sh test -q
 ```
 
-The tests cover temporal information boundaries, data alignment, model computations, transport numerics, calibration and experiment resumption. Native MPS checks run when Metal is available. Numerical and development checks are recorded separately from benchmark results.
+Tests cover temporal boundaries, data alignment, model calculations, transport numerics, calibration and resuming interrupted experiments. Native MPS tests run when Metal is available.
