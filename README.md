@@ -1,13 +1,8 @@
-# Sparse DMT
+# DMT
 
-> **Full code available soon.** The manuscript *Dual-endpoint multiscale unbalanced transport for anti-money-laundering detection* is under review at *Expert Systems with Applications* (ESWA). We plan to release the complete training and evaluation code after peer review. The three Python files in this repository define the Sparse DMT architecture.
+> **Full code available soon.** The manuscript *Dual-endpoint multiscale unbalanced transport for anti-money-laundering detection* is under review at *Expert Systems with Applications* (ESWA). We plan to release the complete training and evaluation code after peer review. The three Python files in this repository define the DMT architecture.
 
-Sparse DMT scores an individual payment using two views of the transaction history.
-
-- **Sender.** How much of this payment could earlier receipts cover, given the other payments drawing on those receipts?
-- **Receiver.** How much of the money received before this payment had already flowed out?
-
-The model estimates plausible allocations of funds. These allocations cannot establish where a payment actually came from.
+This repository implements DMT, a PyTorch model for detecting suspicious payments. The code uses unbalanced optimal transport to measure sender funding and receiver turnover across four time windows. Two tree models combine these measures with observed transaction features to score each payment.
 
 ## Architecture
 
@@ -49,23 +44,23 @@ The 34 candidate concepts describe funding coverage, receiver turnover, unmatche
 
 ### 3. Score the payment
 
-[sparse_dmt.py](sparse_dmt.py) combines the selected concepts with observed attributes, history, availability indicators, capacity bounds and counts. The allocation reaches the tree models through endpoint summaries. Individual flow cells stay out of the classifier. Links through third accounts contribute only observed features.
+[dmt.py](dmt.py) combines the selected concepts with observed attributes, history, availability indicators, capacity bounds and counts. The allocation reaches the tree models through endpoint summaries. Individual flow cells stay out of the classifier. Links through third accounts contribute only observed features.
 
 Each predictor evaluates its first 200 trees on the current inputs. Later trees can use that score as context. The initial trees contribute once to the final logit. Smooth routing at eligible concept and context splits lets the training loss update the endpoint encoder while the tree structure stays fixed.
 
-`SparseDMT` returns the arithmetic mean of the two logits. Higher scores rank payments higher for review. A calibrated probability requires a separate calibration step.
+`DMT` returns the arithmetic mean of the two logits. Higher scores rank payments higher for review. A calibrated probability requires a separate calibration step.
 
 ## Using the code
 
-The modules use Python, PyTorch and NumPy. Start with `SparseDMT` in [sparse_dmt.py](sparse_dmt.py). The example assumes that fitted states and input tensors are already in memory. Fitted weights and the data pipeline are outside this release.
+The modules use Python, PyTorch and NumPy. Start with `DMT` in [dmt.py](dmt.py). The example assumes that fitted states and input tensors are already in memory. Fitted weights and the data pipeline are outside this release.
 
-Each state supplies the endpoint settings, normalization policy, encoder weights, rank map, feature mask and fitted tree paths. `Policy.from_fitted` assembles one predictor from these components. `SparseDMT.from_fitted` takes the live state first and the frozen-reference state second.
+Each state supplies the endpoint settings, normalization policy, encoder weights, rank map, feature mask and fitted tree paths. `Policy.from_fitted` assembles one predictor from these components. `DMT.from_fitted` takes the live state first and the frozen-reference state second.
 
 ```python
 import torch
-from sparse_dmt import SparseDMT
+from dmt import DMT
 
-model = SparseDMT.from_fitted(
+model = DMT.from_fitted(
     live_state, frozen_state, amount_center, amount_scale
 ).eval()
 
