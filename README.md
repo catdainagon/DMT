@@ -1,133 +1,87 @@
-# DMT
+# Sparse DMT
 
-Dual-endpoint multiscale unbalanced transport (DMT) scores individual payments for anti-money-laundering research. At the sender, the model estimates how much of a payment could be funded by earlier receipts, accounting for other outflows that draw on the same funds. At the receiver, it estimates how much of the money received before the payment had already flowed out.
+> **Full code available soon.** The manuscript *Dual-endpoint multiscale unbalanced transport for anti-money-laundering detection* is under review at *Expert Systems with Applications* (ESWA). We plan to release the complete training and evaluation code after peer review. The three Python files in this repository define the Sparse DMT architecture.
 
-**Code availability.** The manuscript *Dual-endpoint multiscale unbalanced transport for anti-money-laundering detection* is under review at *Expert Systems with Applications* (ESWA). This repository currently contains the README and [license](LICENSE). We plan to release the full training code after peer review.
+Sparse DMT scores an individual payment using two views of the transaction history.
 
-## Four-expert DMT
+- **Sender.** How much of this payment could earlier receipts cover, given the other payments drawing on those receipts?
+- **Receiver.** How much of the money received before this payment had already flowed out?
 
-In the model, a learned gate assigns a weight to each expert's logit for the payment being scored.
+The model estimates plausible allocations of funds. These allocations cannot establish where a payment actually came from.
 
-| Expert | What it uses |
+## Architecture
+
+Each payment passes through two predictors. They use the same observed information and differ in how they normalize the cost of matching receipts to outflows. Each predictor has its own endpoint encoder, selected concepts and tree model.
+
+```mermaid
+flowchart TD
+    A["Payment and earlier events at both endpoints"] --> B["Live cost normalization"]
+    A --> C["Frozen-reference cost normalization"]
+    B --> D["Sender and receiver allocations"]
+    C --> E["Sender and receiver allocations"]
+    D --> F["Selected endpoint concepts"]
+    E --> G["Selected endpoint concepts"]
+    F --> H["Tree model with its own context score"]
+    G --> I["Tree model with its own context score"]
+    J["Observed payment, history and opportunity features"] --> H
+    J --> I
+    H --> K["Mean of the two logits"]
+    I --> K
+```
+
+### 1. Match receipts to later outflows
+
+[endpoint.py](endpoint.py) defines the input ledger, event encoder and unbalanced optimal transport solver. The sender ledger includes the payment being scored as an outflow. The receiver ledger ends immediately before that payment.
+
+A shared network encodes the events at both endpoints. For each possible match, a second network scores the event pair using the two embeddings, the log amount ratio, the gap in timestamp ranks and an indicator for a shared payment channel. An outflow can draw on at most 12 earlier positive receipts with the lowest costs. Events at the same timestamp cannot fund one another.
+
+The **live** predictor scales costs by the current encoder’s mean cost over admitted pairs. The **frozen-reference** predictor gets that mean from a fixed copy of the initial encoder. Its active encoder can still learn. Both predictors add 0.08 to the pair cost and to the reference mean before taking their ratio.
+
+Each predictor solves one 720-hour allocation at each endpoint. The solver uses 60 log-domain updates, an entropy weight of 0.08, a marginal penalty of 0.60 and a residual edge cost of 1. Row and column corrections ensure that allocated funds stay within the amounts received and paid. Residuals record amounts left unmatched.
+
+### 2. Summarize the allocations and select concepts
+
+[concepts.py](concepts.py) derives the 6-, 24-, 168- and 720-hour summaries from the same allocation. For example, if a receipt from eight hours ago covers 30% of the current payment, it contributes zero to 6-hour coverage and 30 percentage points to 24-hour coverage. Both views use the same assigned amount.
+
+The 34 candidate concepts describe funding coverage, receiver turnover, unmatched amounts and how widely the assigned funds are spread. Some summaries give more weight to recent activity, measured in elapsed time or transaction steps. Others express activity relative to the amounts available at that endpoint.
+
+`ConceptMap.fit` transforms positive values into smooth weighted ranks and preserves zeros. It then divides the chronological fitting rows into four blocks. A concept qualifies only when the difference between its weighted class means has the same nonzero sign in every block. The model ranks qualifying concepts by their smallest absolute standardized difference across blocks and keeps up to the specified quota. The selection stays fixed during scoring.
+
+### 3. Score the payment
+
+[sparse_dmt.py](sparse_dmt.py) combines the selected concepts with observed attributes, history, availability indicators, capacity bounds and counts. The allocation reaches the tree models through endpoint summaries. Individual flow cells stay out of the classifier. Links through third accounts contribute only observed features.
+
+Each predictor evaluates its first 200 trees on the current inputs. Later trees can use that score as context. The initial trees contribute once to the final logit. Smooth routing at eligible concept and context splits lets the training loss update the endpoint encoder while the tree structure stays fixed.
+
+`SparseDMT` returns the arithmetic mean of the two logits. Higher scores rank payments higher for review. A calibrated probability requires a separate calibration step.
+
+## Using the code
+
+The modules use Python, PyTorch and NumPy. Start with `SparseDMT` in [sparse_dmt.py](sparse_dmt.py). The example assumes that fitted states and input tensors are already in memory. Fitted weights and the data pipeline are outside this release.
+
+Each state supplies the endpoint settings, normalization policy, encoder weights, rank map, feature mask and fitted tree paths. `Policy.from_fitted` assembles one predictor from these components. `SparseDMT.from_fitted` takes the live state first and the frozen-reference state second.
+
+```python
+import torch
+from sparse_dmt import SparseDMT
+
+model = SparseDMT.from_fitted(
+    live_state, frozen_state, amount_center, amount_scale
+).eval()
+
+with torch.inference_mode():
+    result = model(ledger, observed, bridge_context, counts, explain=True)
+
+scores = result["logit"]
+receipt_contributions = result["live"]["flow"][:, 0, :, -1]
+selected = result["live"]["selected"]
+```
+
+| Input | Expected contents |
 | --- | --- |
-| Tabular | Piecewise-linear embeddings of payment attributes and historical summaries. |
-| Temporal | A GRU or causal Transformer encodes each endpoint's history. Attention weights depend on both the payment and each earlier event. |
-| Transport | A learned allocation from earlier inflows to later outflows at each endpoint, solved separately over 6, 24, 168 and 720 hours. The payment being scored enters the sender allocation as an outflow. The receiver allocation uses only earlier transactions. |
-| Concept | Twelve quantities derived from the allocations. They include sender funding coverage and receiver turnover at each horizon, plus residual funding, unexplained outflow and fragmentation at the longest horizon. |
+| `ledger` | A [`Ledger`](endpoint.py) with the query and chronological event tensors. Role 0 is the sender and role 1 is the receiver. Ages are in seconds. |
+| `observed` | One encoded row per payment, with the width expected by both tree models. |
+| `bridge_context` | 40 observed fields per payment describing possible links through third accounts. |
+| `counts` | 104 counts per payment, covering 40 endpoint and 64 third-account opportunities. |
 
-## Sparse DMT in the manuscript revision
-
-For each payment, each of the two sparse DMT predictors solves one 720-hour allocation per endpoint and derives the shorter-window summaries from that plan. The predictors use direct allocations and retain endpoint summaries whose association with the label has the same sign in four chronological training blocks. Both use observed links through third accounts and omit the learned allocation features and concepts for those links.
-
-One predictor normalizes costs using the current encoder and the other uses a frozen reference encoder. The final score averages the logits of their tree models. Evaluation of sparse DMT so far uses development data.
-
-## Four-expert benchmark design
-
-The benchmark uses four synthetic transaction datasets. Three come from public releases. The fourth is generated from profiles in `configs/amlsim/`, with the generator version and realized population counts recorded for each run. [TransXion](https://github.com/chaos-max/TransXion) · [AMLNet v2.0](https://zenodo.org/records/21237971) · [IBM HI-Small](https://www.kaggle.com/datasets/ealtman2019/ibm-transactions-for-anti-money-laundering-aml) · [AMLSim generator](https://github.com/IBM/AMLSim)
-
-Alongside DMT, the suite includes a model with both the transport and concept paths removed, a variant that uses deterministic allocation proxies, and 19 comparators.
-
-| Group | Comparators |
-| --- | --- |
-| Tabular and history (5) | Logistic regression and XGBoost on raw attributes, XGBoost and LightGBM on history features, and a history-feature MLP. |
-| Graph and allocation (7) | GraphSAGE, GAT, TGAT-style and TGN-style models, MultiGIN, a line-graph classifier and a transport-concept classifier. |
-| Snapshot (7) | EvolveGCN–GRU and six combinations of a GCN or GAT encoder with a GRU, LSTM or causal Transformer head. |
-
-The graph models use local transaction histories adapted to the payment-scoring task. Evaluation covers average precision, calibration, positives found at fixed alert budgets, variation across training seeds and paired bootstrap intervals.
-
-For each payment, the default pipeline builds same-currency histories from strictly earlier transactions and fits preprocessing statistics on training data. When a group of positive transactions crosses a partition boundary, the default excludes the affected transactions from prediction targets. Earlier transactions in that group can still appear in a later payment's history. This rule uses labels to define the retrospective benchmark population. The `purge` stage compares alternative rules for targets and histories.
-
-## Running the four-expert benchmark after release
-
-### Environment
-
-Use Python 3.11 or later. The reference Apple Silicon environment uses native ARM64 Python 3.12. From the directory containing `setup.sh` and `run.sh`, run
-
-```bash
-bash setup.sh
-./run.sh doctor
-```
-
-Setup creates `.venv`, installs `requirements-tested.txt`, checks dependencies and runs the tests. The broader package bounds are in `requirements.txt`. The resolved Apple Silicon environment is in `requirements-lock-macos-arm64-py312.txt`. Set `AML_PYTHON` to choose an interpreter. Use `bash setup.sh --recreate` to rebuild the environment and preserve the previous installation.
-
-Generating AMLSim data requires a Java 8 JDK, Maven, Git and MASON 20. The setup checks these tools separately.
-
-### Development check
-
-For a short run on IBM HI-Small, use
-
-```bash
-./run.sh --suite full --datasets ibm_hi_small \
-  --development --max-targets 8000 --max-epochs 1 --seeds 11 \
-  --stages primary diagnostics analysis --run-name development_check
-```
-
-Development mode selects a target subset enriched for positive labels and marks its outputs `pipeline_validation_only`. Its scores apply to that subset. Omit `--development` to evaluate the full eligible benchmark population.
-
-### Full benchmark
-
-Preview the fit count, then start a named run across all four datasets.
-
-```bash
-./run.sh --suite full --dry-run
-./run.sh --suite full --run-name full_benchmark
-```
-
-The default plan schedules 1,308 training fits, including final fits across five seeds and the sensitivity studies. The workflow acquires missing data, prepares histories and features, selects configurations, fits the models, calibrates predictions and exports the analyses. Use `--datasets` to limit the datasets and `--stages` to select stages.
-
-| Stage | Purpose |
-| --- | --- |
-| `primary` | Select configurations and train the final models. |
-| `purge` | Compare rules for excluding targets and historical context. |
-| `sensitivity` | Vary DMT's history length and transport parameters. |
-| `diagnostics` | Inspect example allocations, concept agreement and solver accuracy. |
-| `analysis` | Evaluate ensembles, uncertainty, calibration and subgroups. |
-
-Later stages use the selections and outputs from `primary`. To resume, keep the dependency environment fixed and repeat the command. Completed jobs are reused when the recorded code, settings and inputs match. Choose a new `--run-name` when changing the experiment configuration.
-
-### Parameter search
-
-The default search uses a compact grid. Bounded random search varies learning rates, network widths, regularization and model-specific settings. Selection uses average precision on the selection partition, with Brier score as the tie-breaker. Calibration and test data are held apart from this search.
-
-```bash
-# Select among 20 candidates per model and save the configurations.
-./run.sh --suite full --search random --search-trials 20 \
-  --search-only --run-name full_random20
-
-# Use the saved selections for the final fits and analyses.
-./run.sh --suite full --search random --search-trials 20 \
-  --run-name full_random20
-```
-
-Edit a copy of `configs/search_space.json` and pass it with `--search-space` to change the ranges. Use `--search-seed` for parameter sampling and `--search-seeds 11 22 33` to fit each candidate with multiple training seeds. Final fits default to seeds 11, 22, 33, 44 and 55. The training budget is set by `--batch-size`, `--patience` and `--max-epochs`. Development mode caps the search at one candidate per model.
-
-### Data and outputs
-
-The release layout places `Data/` and `Experiments/` beside the code directory.
-
-```text
-AML/
-├── Codes/              # Source, configurations, tests and scripts
-├── Data/
-│   ├── raw/            # Downloaded source files
-│   ├── canonical/      # Canonical transaction tables
-│   ├── processed/      # Splits, features, histories and proxies
-│   └── generator/      # AMLSim source, environment and generated records
-└── Experiments/        # Named runs, checkpoints, predictions and analyses
-```
-
-Use `--root` to choose the parent of `Data/` and `Experiments/`. Use `--no-download` when the canonical datasets are already available locally. Public downloads are versioned or checked against a checksum. Each run records source hashes, split membership, model settings, selected configurations, calibration parameters and predictions aligned by transaction.
-
-Within `Codes/`, the model and pipeline live in `aml_pipeline/`, configurations in `configs/`, tests in `tests/` and supporting checks in `scripts/`.
-
-### Hardware and tests
-
-Neural models support `--device auto`, `--device cpu`, `--device mps` and `--device cuda`. Automatic selection uses an available accelerator. Boosting, logistic regression, data preparation and statistical analysis run on the CPU. Each fit records its device and runtime.
-
-On Apple Silicon, MPS uses float32 for model arithmetic. The pipeline computes timestamp order, horizon membership and snapshot boundaries in integer microseconds before transferring data to the device.
-
-```bash
-./run.sh test -q
-```
-
-Tests cover temporal boundaries, data alignment, model calculations, transport numerics, calibration and resuming interrupted experiments. Native MPS tests run when Metal is available.
+With `explain=True`, the `live` and `frozen` entries expose each predictor’s allocation, admissible matches, raw and ranked concepts, selection mask, context score and logit. The final sender column in `flow` gives each receipt’s contribution to the payment in normalized ledger units. With the default `explain=False`, the model returns only the score tensor.
